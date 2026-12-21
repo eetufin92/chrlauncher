@@ -8,6 +8,8 @@ using System.IO.Compression;
 using System.Linq;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -63,7 +65,7 @@ namespace ChromiumLauncher
                 }
 
                 string rawBinDir = Config.GetValueOrDefault("ChromiumDirectory", ".\\bin");
-                string binDir = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, rawBinDir));
+                string binDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, rawBinDir)));
                 
                 string exeName = Config.GetValueOrDefault("ChromiumBinary", "chrome.exe");
                 string exePath = Path.Combine(binDir, exeName);
@@ -91,13 +93,41 @@ namespace ChromiumLauncher
                 // Trigger update check if needed
                 if ((shouldCheckUpdate || isExeMissing || isWidevineMissing) && !isExeInUse)
                 {
-                    Log($"Initiating async update check... (Force Download: {isExeMissing})");
-                    CheckAndUpdateAsync(updateUrl, binDir, isExeMissing).GetAwaiter().GetResult();
-
-                    // Check and update Widevine CDM if enabled
-                    if (enableWidevine)
+                    using var updateMutex = new Mutex(false, GetUpdateMutexName(binDir));
+                    bool hasMutex = false;
+                    try
                     {
-                        DownloadWidevineDirectlyAsync(binDir, targetArch).GetAwaiter().GetResult();
+                        try
+                        {
+                            hasMutex = updateMutex.WaitOne(0);
+                        }
+                        catch (AbandonedMutexException)
+                        {
+                            hasMutex = true;
+                        }
+
+                        if (!hasMutex)
+                        {
+                            Log("Another launcher instance is already updating this directory. Skipping update check.");
+                        }
+                        else
+                        {
+                            if (!IsChromiumRunning(binDir, exeName) && (shouldCheckUpdate || isExeMissing))
+                            {
+                                Log($"Initiating async update check... (Force Download: {isExeMissing})");
+                                CheckAndUpdateAsync(updateUrl, binDir, exeName, isExeMissing).GetAwaiter().GetResult();
+                            }
+
+                            // Check and update Widevine CDM if enabled and browser is not running
+                            if (enableWidevine && !IsChromiumRunning(binDir, exeName))
+                            {
+                                DownloadWidevineDirectlyAsync(binDir, exeName, targetArch).GetAwaiter().GetResult();
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        if (hasMutex) updateMutex.ReleaseMutex();
                     }
                 }
 
@@ -161,7 +191,7 @@ namespace ChromiumLauncher
             Log($"Updated ChromiumLastCheck to {currentTimestamp}");
         }
 
-        static async Task CheckAndUpdateAsync(string updateUrl, string binDir, bool forceDownload)
+        static async Task CheckAndUpdateAsync(string updateUrl, string binDir, string exeName, bool forceDownload)
         {
             try
             {
@@ -244,8 +274,15 @@ namespace ChromiumLauncher
                     if (forceDownload || newTimestamp > currentLastCheck)
                     {
                         Log($"Downloading version ({version})...");
-                        await ShowDownloadUiAndInstall(downloadUrl, version, binDir);
-                        UpdateLastCheckTime();
+                        bool installed = await ShowDownloadUiAndInstall(downloadUrl, version, binDir, exeName);
+                        if (installed)
+                        {
+                            UpdateLastCheckTime();
+                        }
+                        else
+                        {
+                            Log("Chromium update was skipped, cancelled, or failed. ChromiumLastCheck was not updated.");
+                        }
                     }
                     else
                     {
@@ -268,12 +305,16 @@ namespace ChromiumLauncher
             }
         }
 
-        static async Task ShowDownloadUiAndInstall(string downloadUrl, string version, string binDir)
+        static Task<bool> ShowDownloadUiAndInstall(string downloadUrl, string version, string binDir, string exeName)
         {
             using var cts = new CancellationTokenSource();
             bool skipped = false;
+            bool installed = false;
+            bool isInstalling = false;
+            bool isCompleted = false;
+            string tempZipFile = Path.Combine(Path.GetTempPath(), $"chromium_update_{Guid.NewGuid():N}.zip");
 
-            var form = new Form
+            using var form = new Form
             {
                 Text = "chrlauncher updater",
                 Size = new Size(400, 160),
@@ -289,10 +330,28 @@ namespace ChromiumLauncher
 
             btnSkip.Click += (s, e) =>
             {
+                if (isInstalling || skipped) return;
                 Log("User clicked Skip.");
                 skipped = true;
+                btnSkip.Enabled = false;
+                lbl.Text = "Cancelling...";
                 cts.Cancel();
-                form.Close();
+            };
+
+            form.FormClosing += (s, e) =>
+            {
+                if (!isCompleted)
+                {
+                    e.Cancel = true;
+                    if (!isInstalling && !skipped)
+                    {
+                        Log("User closed updater window.");
+                        skipped = true;
+                        btnSkip.Enabled = false;
+                        lbl.Text = "Cancelling...";
+                        cts.Cancel();
+                    }
+                }
             };
 
             form.Controls.Add(lbl);
@@ -303,115 +362,249 @@ namespace ChromiumLauncher
             {
                 try
                 {
-                    string tempZipFile = Path.Combine(Path.GetTempPath(), "chromium_update.zip");
-                    
                     using var client = new HttpClient();
                     using var response = await client.GetAsync(downloadUrl, HttpCompletionOption.ResponseHeadersRead, cts.Token);
                     
                     response.EnsureSuccessStatusCode();
                     long? totalBytes = response.Content.Headers.ContentLength;
 
-                    using var contentStream = await response.Content.ReadAsStreamAsync(cts.Token);
-                    using var fileStream = new FileStream(tempZipFile, FileMode.Create, FileAccess.Write, FileShare.None, 8192, true);
-
-                    var buffer = new byte[8192];
-                    bool isMoreToRead = true;
-                    long totalRead = 0;
-
-                    while (isMoreToRead)
+                    using (var contentStream = await response.Content.ReadAsStreamAsync(cts.Token))
+                    using (var fileStream = new FileStream(tempZipFile, FileMode.Create, FileAccess.Write, FileShare.None, 8192, true))
                     {
-                        if (cts.Token.IsCancellationRequested) break;
+                        var buffer = new byte[8192];
+                        long totalRead = 0;
 
-                        int read = await contentStream.ReadAsync(buffer, 0, buffer.Length, cts.Token);
-                        if (read == 0)
+                        while (!cts.Token.IsCancellationRequested)
                         {
-                            isMoreToRead = false;
-                        }
-                        else
-                        {
+                            int read = await contentStream.ReadAsync(buffer, 0, buffer.Length, cts.Token);
+                            if (read == 0) break;
+
                             await fileStream.WriteAsync(buffer, 0, read, cts.Token);
                             totalRead += read;
 
-                            if (totalBytes.HasValue)
+                            if (totalBytes.HasValue && totalBytes.Value > 0)
                             {
-                                int percentage = (int)((totalRead * 100) / totalBytes.Value);
-                                pbar.Invoke((Action)(() => pbar.Value = percentage));
+                                int percentage = (int)Math.Clamp((totalRead * 100) / totalBytes.Value, 0, 100);
+                                pbar.Value = percentage;
                             }
                         }
                     }
 
-                    fileStream.Close();
-
-                    if (!skipped)
+                    if (!skipped && !cts.Token.IsCancellationRequested)
                     {
-                        lbl.Invoke((Action)(() => lbl.Text = "Extracting and installing..."));
-                        pbar.Invoke((Action)(() => pbar.Style = ProgressBarStyle.Marquee));
+                        isInstalling = true;
+                        btnSkip.Enabled = false;
+                        lbl.Text = "Extracting and installing...";
+                        pbar.Style = ProgressBarStyle.Marquee;
                         
-                        await Task.Run(() => InstallUpdate(tempZipFile, binDir));
-                        File.Delete(tempZipFile);
+                        installed = await Task.Run(() => InstallUpdate(tempZipFile, binDir, exeName, form));
                     }
                 }
                 catch (OperationCanceledException) { }
                 catch (Exception ex) 
                 { 
                     Log($"Download/Install failed: {ex.Message}");
-                    MessageBox.Show("Update failed: " + ex.Message, "Download Error", MessageBoxButtons.OK, MessageBoxIcon.Error); 
+                    MessageBox.Show(form, "Update failed: " + ex.Message, "Download Error", MessageBoxButtons.OK, MessageBoxIcon.Error); 
                 }
                 finally 
                 { 
-                    form.Close(); 
+                    try
+                    {
+                        if (File.Exists(tempZipFile)) File.Delete(tempZipFile);
+                    }
+                    catch { }
+
+                    isCompleted = true;
+                    if (!form.IsDisposed) form.Close(); 
                 }
             };
 
             Application.Run(form);
+            return Task.FromResult(installed);
         }
 
-        static void InstallUpdate(string zipPath, string binDir)
+        static bool InstallUpdate(string zipPath, string binDir, string exeName, Form ownerForm)
         {
-            string tempExtractDir = Path.Combine(Path.GetTempPath(), "chromium_extract_" + Guid.NewGuid().ToString());
-            ZipFile.ExtractToDirectory(zipPath, tempExtractDir);
+            string normalizedBinDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(binDir));
+            string? parentDir = Path.GetDirectoryName(normalizedBinDir);
+            string stagingBaseDir = !string.IsNullOrEmpty(parentDir) ? parentDir : Path.GetTempPath();
+            Directory.CreateDirectory(stagingBaseDir);
 
-            var extractedDirs = Directory.GetDirectories(tempExtractDir);
-            string sourceDir = extractedDirs.Length == 1 ? extractedDirs[0] : tempExtractDir;
+            string tempExtractDir = Path.Combine(stagingBaseDir, $".chrlauncher_extract_{Guid.NewGuid():N}");
+            string? backupDir = null;
+            bool swapped = false;
 
-            // Preserve existing WidevineCdm folder across updates
-            string widevineDir = Path.Combine(binDir, "WidevineCdm");
-            string tempWidevineBackup = Path.Combine(Path.GetTempPath(), "WidevineCdm_Backup_" + Guid.NewGuid().ToString());
-            bool hasWidevine = Directory.Exists(widevineDir);
-
-            if (hasWidevine)
+            try
             {
-                Log("Preserving existing WidevineCdm folder during Chromium update...");
-                if (Directory.Exists(tempWidevineBackup)) Directory.Delete(tempWidevineBackup, true);
-                Directory.Move(widevineDir, tempWidevineBackup);
+                ZipFile.ExtractToDirectory(zipPath, tempExtractDir);
+
+                var extractedDirs = Directory.GetDirectories(tempExtractDir);
+                var extractedFiles = Directory.GetFiles(tempExtractDir);
+                string sourceDir = (extractedDirs.Length == 1 && extractedFiles.Length == 0) ? extractedDirs[0] : tempExtractDir;
+
+                swapped = SwapDirectoryWithLockHandling(sourceDir, normalizedBinDir, normalizedBinDir, exeName, stagingBaseDir, ownerForm, out backupDir);
+                if (!swapped) return false;
+
+                if (backupDir != null)
+                {
+                    string oldWidevineDir = Path.Combine(backupDir, "WidevineCdm");
+                    if (Directory.Exists(oldWidevineDir))
+                    {
+                        Log("Restoring WidevineCdm folder to new bin directory...");
+                        string restoredWidevineDir = Path.Combine(normalizedBinDir, "WidevineCdm");
+                        if (Directory.Exists(restoredWidevineDir)) Directory.Delete(restoredWidevineDir, true);
+                        MoveDirectorySafe(oldWidevineDir, restoredWidevineDir);
+                    }
+                }
+
+                return true;
+            }
+            finally
+            {
+                if (swapped && backupDir != null && Directory.Exists(normalizedBinDir))
+                {
+                    try
+                    {
+                        if (Directory.Exists(backupDir)) Directory.Delete(backupDir, true);
+                    }
+                    catch (Exception ex)
+                    {
+                        Log($"Warning: Could not delete backup directory '{backupDir}': {ex.Message}");
+                    }
+                }
+
+                try
+                {
+                    if (Directory.Exists(tempExtractDir)) Directory.Delete(tempExtractDir, true);
+                }
+                catch (Exception ex)
+                {
+                    Log($"Warning: Could not delete temp extract directory '{tempExtractDir}': {ex.Message}");
+                }
+            }
+        }
+
+        static bool SwapDirectoryWithLockHandling(
+            string sourceDir,
+            string targetDir,
+            string lockCheckBinDir,
+            string exeName,
+            string stagingBaseDir,
+            Form ownerForm,
+            out string? backupDir)
+        {
+            backupDir = null;
+
+            while (true)
+            {
+                if (IsChromiumRunning(lockCheckBinDir, exeName))
+                {
+                    Log("Chromium is running while attempting to install update. Prompting user.");
+                    if (!PromptRetryLockedInstall(ownerForm, "Chromium is currently running.\n\nPlease close all browser windows and click Retry to finish installing the update, or Cancel to postpone it."))
+                    {
+                        Log("Update installation cancelled by user because browser is running.");
+                        return false;
+                    }
+                    continue;
+                }
+
+                try
+                {
+                    if (Directory.Exists(targetDir))
+                    {
+                        backupDir = Path.Combine(stagingBaseDir, $".chrlauncher_backup_{Guid.NewGuid():N}");
+                        Directory.Move(targetDir, backupDir);
+                    }
+
+                    try
+                    {
+                        MoveDirectorySafe(sourceDir, targetDir);
+                    }
+                    catch
+                    {
+                        if (backupDir != null && Directory.Exists(backupDir) && !Directory.Exists(targetDir))
+                        {
+                            try { Directory.Move(backupDir, targetDir); } catch { }
+                        }
+                        throw;
+                    }
+
+                    return true;
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                {
+                    if (!Directory.Exists(targetDir) && backupDir != null && Directory.Exists(backupDir))
+                    {
+                        throw;
+                    }
+
+                    backupDir = null;
+                    Log($"Directory swap blocked by file lock or access error: {ex.Message}");
+                    if (!PromptRetryLockedInstall(ownerForm, $"Browser files are currently locked and cannot be replaced ({ex.Message}).\n\nPlease close all browser windows and click Retry to finish installing the update, or Cancel to postpone it."))
+                    {
+                        Log("Update installation cancelled by user due to locked files.");
+                        return false;
+                    }
+                }
+            }
+        }
+
+        static bool PromptRetryLockedInstall(Form ownerForm, string message)
+        {
+            DialogResult result = DialogResult.Cancel;
+            if (!ownerForm.IsDisposed && ownerForm.IsHandleCreated)
+            {
+                ownerForm.Invoke((Action)(() =>
+                {
+                    result = MessageBox.Show(
+                        ownerForm,
+                        message,
+                        "Browser Running",
+                        MessageBoxButtons.RetryCancel,
+                        MessageBoxIcon.Warning);
+                }));
+            }
+            else
+            {
+                result = MessageBox.Show(
+                    message,
+                    "Browser Running",
+                    MessageBoxButtons.RetryCancel,
+                    MessageBoxIcon.Warning);
+            }
+            return result == DialogResult.Retry;
+        }
+
+        static void MoveDirectorySafe(string sourceDir, string destDir)
+        {
+            string? sourceRoot = Path.GetPathRoot(Path.GetFullPath(sourceDir));
+            string? destRoot = Path.GetPathRoot(Path.GetFullPath(destDir));
+
+            if (string.Equals(sourceRoot, destRoot, StringComparison.OrdinalIgnoreCase))
+            {
+                Directory.Move(sourceDir, destDir);
+                return;
             }
 
-            if (Directory.Exists(binDir)) Directory.Delete(binDir, true);
-            Directory.CreateDirectory(binDir);
-
+            Directory.CreateDirectory(destDir);
             foreach (string dirPath in Directory.GetDirectories(sourceDir, "*", SearchOption.AllDirectories))
             {
-                Directory.CreateDirectory(dirPath.Replace(sourceDir, binDir));
+                Directory.CreateDirectory(dirPath.Replace(sourceDir, destDir));
             }
-
-            foreach (string newPath in Directory.GetFiles(sourceDir, "*.*", SearchOption.AllDirectories))
+            foreach (string filePath in Directory.GetFiles(sourceDir, "*.*", SearchOption.AllDirectories))
             {
-                File.Move(newPath, newPath.Replace(sourceDir, binDir));
+                File.Move(filePath, filePath.Replace(sourceDir, destDir));
             }
+            Directory.Delete(sourceDir, true);
+        }
 
-            // Restore WidevineCdm folder to the new bin directory
-            if (hasWidevine && Directory.Exists(tempWidevineBackup))
-            {
-                Log("Restoring WidevineCdm folder to new bin directory...");
-                string restoredWidevineDir = Path.Combine(binDir, "WidevineCdm");
-                if (Directory.Exists(restoredWidevineDir)) Directory.Delete(restoredWidevineDir, true);
-                Directory.Move(tempWidevineBackup, restoredWidevineDir);
-            }
-
-            Directory.Delete(tempExtractDir, true);
+        static string GetUpdateMutexName(string binDir)
+        {
+            byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(binDir.ToUpperInvariant()));
+            return $"Local\\ChromiumLauncher_Update_{Convert.ToHexString(hash)[..16]}";
         }
         
-        static async Task DownloadWidevineDirectlyAsync(string binDir, string targetArch)
+        static async Task DownloadWidevineDirectlyAsync(string binDir, string exeName, string targetArch)
         {
             try
             {
@@ -486,8 +679,10 @@ namespace ChromiumLauncher
                 // --- UI Download Logic ---
                 using var cts = new CancellationTokenSource();
                 bool skipped = false;
+                bool isInstalling = false;
+                bool isCompleted = false;
 
-                var form = new Form
+                using var form = new Form
                 {
                     Text = "Widevine Updater",
                     Size = new Size(400, 160),
@@ -503,10 +698,28 @@ namespace ChromiumLauncher
 
                 btnSkip.Click += (s, e) =>
                 {
+                    if (isInstalling || skipped) return;
                     Log("User clicked Skip for Widevine.");
                     skipped = true;
+                    btnSkip.Enabled = false;
+                    lbl.Text = "Cancelling...";
                     cts.Cancel();
-                    form.Close();
+                };
+
+                form.FormClosing += (s, e) =>
+                {
+                    if (!isCompleted)
+                    {
+                        e.Cancel = true;
+                        if (!isInstalling && !skipped)
+                        {
+                            Log("User closed Widevine updater window.");
+                            skipped = true;
+                            btnSkip.Enabled = false;
+                            lbl.Text = "Cancelling...";
+                            cts.Cancel();
+                        }
+                    }
                 };
 
                 form.Controls.Add(lbl);
@@ -526,35 +739,29 @@ namespace ChromiumLauncher
                         using var ms = new MemoryStream(); // Download into memory
 
                         var buffer = new byte[8192];
-                        bool isMoreToRead = true;
                         long totalRead = 0;
 
-                        while (isMoreToRead)
+                        while (!cts.Token.IsCancellationRequested)
                         {
-                            if (cts.Token.IsCancellationRequested) break;
-
                             int read = await contentStream.ReadAsync(buffer, 0, buffer.Length, cts.Token);
-                            if (read == 0)
-                            {
-                                isMoreToRead = false;
-                            }
-                            else
-                            {
-                                await ms.WriteAsync(buffer, 0, read, cts.Token);
-                                totalRead += read;
+                            if (read == 0) break;
 
-                                if (totalBytes.HasValue)
-                                {
-                                    int percentage = (int)((totalRead * 100) / totalBytes.Value);
-                                    pbar.Invoke((Action)(() => pbar.Value = percentage));
-                                }
+                            await ms.WriteAsync(buffer, 0, read, cts.Token);
+                            totalRead += read;
+
+                            if (totalBytes.HasValue && totalBytes.Value > 0)
+                            {
+                                int percentage = (int)Math.Clamp((totalRead * 100) / totalBytes.Value, 0, 100);
+                                pbar.Value = percentage;
                             }
                         }
 
-                        if (!skipped)
+                        if (!skipped && !cts.Token.IsCancellationRequested)
                         {
-                            lbl.Invoke((Action)(() => lbl.Text = "Extracting Widevine payload..."));
-                            pbar.Invoke((Action)(() => pbar.Style = ProgressBarStyle.Marquee));
+                            isInstalling = true;
+                            btnSkip.Enabled = false;
+                            lbl.Text = "Extracting Widevine payload...";
+                            pbar.Style = ProgressBarStyle.Marquee;
                             
                             await Task.Run(() => 
                             {
@@ -577,18 +784,49 @@ namespace ChromiumLauncher
                                     return;
                                 }
 
-                                string tempZip = Path.Combine(Path.GetTempPath(), "widevine_payload.zip");
-                                using (var fs = new FileStream(tempZip, FileMode.Create))
-                                {
-                                    fs.Write(crxBytes, zipStart, crxBytes.Length - zipStart);
-                                }
+                                Directory.CreateDirectory(binDir);
+                                string tempZip = Path.Combine(Path.GetTempPath(), $"widevine_payload_{Guid.NewGuid():N}.zip");
+                                string widevineStagingDir = Path.Combine(binDir, $".widevine_staging_{Guid.NewGuid():N}");
+                                string? widevineBackupDir = null;
+                                bool swapped = false;
 
-                                if (Directory.Exists(widevineDir)) Directory.Delete(widevineDir, true);
-                                
-                                ZipFile.ExtractToDirectory(tempZip, widevineDir);
-                                File.Delete(tempZip);
-                                
-                                Log($"Widevine CDM ({targetArch}) updated successfully to version {remoteVersion}.");
+                                try
+                                {
+                                    using (var fs = new FileStream(tempZip, FileMode.Create))
+                                    {
+                                        fs.Write(crxBytes, zipStart, crxBytes.Length - zipStart);
+                                    }
+
+                                    ZipFile.ExtractToDirectory(tempZip, widevineStagingDir);
+                                    swapped = SwapDirectoryWithLockHandling(widevineStagingDir, widevineDir, binDir, exeName, binDir, form, out widevineBackupDir);
+                                    if (swapped)
+                                    {
+                                        Log($"Widevine CDM ({targetArch}) updated successfully to version {remoteVersion}.");
+                                    }
+                                }
+                                finally
+                                {
+                                    try
+                                    {
+                                        if (File.Exists(tempZip)) File.Delete(tempZip);
+                                    }
+                                    catch { }
+
+                                    if (swapped && widevineBackupDir != null && Directory.Exists(widevineDir))
+                                    {
+                                        try
+                                        {
+                                            if (Directory.Exists(widevineBackupDir)) Directory.Delete(widevineBackupDir, true);
+                                        }
+                                        catch { }
+                                    }
+
+                                    try
+                                    {
+                                        if (Directory.Exists(widevineStagingDir)) Directory.Delete(widevineStagingDir, true);
+                                    }
+                                    catch { }
+                                }
                             });
                         }
                     }
@@ -596,11 +834,12 @@ namespace ChromiumLauncher
                     catch (Exception ex)
                     {
                         Log($"Widevine payload download/extraction failed: {ex.Message}");
-                        MessageBox.Show("Widevine Update failed: " + ex.Message, "Download Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        MessageBox.Show(form, "Widevine Update failed: " + ex.Message, "Download Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
                     }
                     finally
                     {
-                        form.Close();
+                        isCompleted = true;
+                        if (!form.IsDisposed) form.Close();
                     }
                 };
 
@@ -640,22 +879,39 @@ namespace ChromiumLauncher
 
         static bool IsChromiumRunning(string binDirectory, string exeName)
         {
-            string normalizedBinDir = Path.GetFullPath(binDirectory).TrimEnd('\\') + "\\";
-            string processName = Path.GetFileNameWithoutExtension(exeName);
-            Process[] targetProcesses = Process.GetProcessesByName(processName);
+            if (!Directory.Exists(binDirectory)) return false;
 
-            foreach (Process p in targetProcesses)
+            string fullBinDir = Path.GetFullPath(binDirectory);
+            string normalizedBinDir = fullBinDir.EndsWith(Path.DirectorySeparatorChar)
+                ? fullBinDir
+                : fullBinDir + Path.DirectorySeparatorChar;
+            string exeFullPath = Path.GetFullPath(Path.Combine(fullBinDir, exeName));
+
+            Process[] processes = Process.GetProcesses();
+            try
             {
-                try
+                foreach (Process p in processes)
                 {
-                    string processPath = p.MainModule.FileName;
-                    if (processPath.StartsWith(normalizedBinDir, StringComparison.OrdinalIgnoreCase))
+                    try
                     {
-                        return true; 
+                        string? processPath = p.MainModule?.FileName;
+                        if (!string.IsNullOrEmpty(processPath) &&
+                            (processPath.StartsWith(normalizedBinDir, StringComparison.OrdinalIgnoreCase) ||
+                             processPath.Equals(exeFullPath, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            return true;
+                        }
                     }
+                    catch (Win32Exception) { }
+                    catch (InvalidOperationException) { }
                 }
-                catch (Win32Exception) { }
-                catch (InvalidOperationException) { }
+            }
+            finally
+            {
+                foreach (Process p in processes)
+                {
+                    p.Dispose();
+                }
             }
 
             return false;

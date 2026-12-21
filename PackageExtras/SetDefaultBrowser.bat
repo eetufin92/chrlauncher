@@ -1,9 +1,9 @@
 @echo off
 
-set "CHRLAUNCHER_NAME=chrlauncher"
-set "CHRLAUNCHER_NAME_SHORT=chrlauncher"
+set "CHRLAUNCHER_NAME=ChromiumLauncher"
+set "CHRLAUNCHER_NAME_SHORT=ChromiumLauncher"
 set "CHRLAUNCHER_DESCRIPTION=Chromium portable launcher and updater"
-set "CHRLAUNCHER_PATH=%~dp0chrlauncher.exe"
+set "CHRLAUNCHER_PATH=%~dp0ChromiumLauncher.exe"
 set "CHRLAUNCHER_ICON=\"%CHRLAUNCHER_PATH%\",0"
 set "CHRLAUNCHER_ARGS=\"%CHRLAUNCHER_PATH%\" \"%%1\""
 
